@@ -28,11 +28,11 @@ import javax.inject.Inject
 @AndroidEntryPoint class PulseAccessibility: AccessibilityService() {
     @Inject lateinit var runtime: PulseRuntime
     companion object { var instance: PulseAccessibility?=null; private set }
-    override fun onServiceConnected() { instance=this; runtime.accessConnected(true) }
+    override fun onServiceConnected() { instance=this; runtime.accessConnected(true); runtime.refreshAccessibilityKeyFilterConflicts() }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) { /* No screen content is retained. */ }
     override fun onInterrupt() { runtime.stopRecording() }
     override fun onKeyEvent(event: KeyEvent): Boolean = runtime.input(event,"Accessibility")
-    override fun onDestroy() { instance=null; runtime.accessConnected(false); super.onDestroy() }
+    override fun onDestroy() { instance=null; runtime.accessConnected(false); runtime.refreshAccessibilityKeyFilterConflicts(); super.onDestroy() }
 }
 
 /** Only grants authorized session discovery. Notification contents are never read. */
@@ -44,6 +44,24 @@ class MediaProbe(private val context: Context,private val runtime: PulseRuntime)
     private var silence: MediaPlayer?=null
     private var captureRequested=false
     private var persistentRequested=false
+    private var routingWakeMode=false
+    private var priorityRefreshUntil=0L
+    private val priorityRefreshRunnable=Runnable {
+        if(!persistentRequested || session==null) return@Runnable
+        val player=silence ?: return@Runnable
+        if(!runCatching { player.isPlaying }.getOrDefault(false)) return@Runnable
+        try {
+            // Android routes AVRCP media buttons directly to the UID whose audio
+            // playback most recently became active. Refresh our silent track after
+            // another player starts so its commands reach the gesture session first.
+            player.pause()
+            priorityRefreshUntil=SystemClock.uptimeMillis()+1_500L
+            handler.postDelayed({
+                if(persistentRequested && silence===player && session!=null)
+                    runCatching { player.start() }
+            },120L)
+        } catch (_: RuntimeException) { }
+    }
     private val handler=Handler(Looper.getMainLooper())
     private val transportCallbacks=TransportCallbackBuffer()
     private val flushTransport=Runnable { flushTransportCallbacks() }
@@ -57,10 +75,21 @@ class MediaProbe(private val context: Context,private val runtime: PulseRuntime)
         persistentRequested=true
         try { ensureStarted() } catch(e: Exception) { persistentRequested=false; throw e }
     }
-    fun stopPersistent() { persistentRequested=false; stopIfUnused() }
+    fun stopPersistent() {
+        persistentRequested=false
+        handler.removeCallbacks(priorityRefreshRunnable)
+        if(captureRequested) setRoutingWakeMode(false)
+        stopIfUnused()
+    }
+
+    fun refreshMediaButtonPriority() {
+        if(!persistentRequested || SystemClock.uptimeMillis()<priorityRefreshUntil) return
+        handler.removeCallbacks(priorityRefreshRunnable)
+        handler.postDelayed(priorityRefreshRunnable,500L)
+    }
 
     private fun ensureStarted() {
-        if(session!=null) return
+        if(session!=null) { setRoutingWakeMode(persistentRequested); return }
         val activeSession=MediaSession(context,"Earbud Gestures input probe").apply {
             setCallback(object: MediaSession.Callback() {
                 override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
@@ -81,6 +110,9 @@ class MediaProbe(private val context: Context,private val runtime: PulseRuntime)
         }
         val player=MediaPlayer()
         try {
+            // Keep the CPU awake only for persistent routing; short foreground
+            // recordings do not need a wake lock.
+            player.setWakeMode(context.applicationContext,if(persistentRequested) PowerManager.PARTIAL_WAKE_LOCK else 0)
             player.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
             player.setDataSource(silenceFile().absolutePath)
@@ -95,6 +127,7 @@ class MediaProbe(private val context: Context,private val runtime: PulseRuntime)
             activeSession.isActive=true
             session=activeSession
             silence=player
+            routingWakeMode=persistentRequested
             runtime.probe(true)
         } catch(e: Exception) {
             runCatching { player.release() }
@@ -102,12 +135,18 @@ class MediaProbe(private val context: Context,private val runtime: PulseRuntime)
             throw e
         }
     }
+    private fun setRoutingWakeMode(enabled: Boolean) {
+        if(routingWakeMode==enabled) return
+        silence?.setWakeMode(context.applicationContext,if(enabled) PowerManager.PARTIAL_WAKE_LOCK else 0)
+        routingWakeMode=enabled
+    }
     private fun stopIfUnused() {
         if(captureRequested || persistentRequested) return
         handler.removeCallbacks(flushTransport)
         flushTransportCallbacks()
         silence?.let { player -> runCatching { if(player.isPlaying) player.stop() }; runCatching { player.release() } }
         silence=null
+        routingWakeMode=false
         session?.let { it.isActive=false; it.release() }
         session=null
         runtime.probe(false)
@@ -161,6 +200,7 @@ class MediaProbe(private val context: Context,private val runtime: PulseRuntime)
     private var monitorMode=false
     private var observersStarted=false
     private var mediaProbeRetry: Job?=null
+    private var routingWakeLock: PowerManager.WakeLock?=null
     private val servicePreferences by lazy { getSharedPreferences("controller_service",MODE_PRIVATE) }
     override fun onBind(intent: Intent?)=null
     override fun onCreate() {
@@ -188,6 +228,7 @@ class MediaProbe(private val context: Context,private val runtime: PulseRuntime)
             runtime.report("Could not start background gesture routing. Open Earbud Gestures and try again.")
             stopSelf(); return START_NOT_STICKY
         }
+        updateRoutingWakeLock(runtime.state.value.routing)
         if(!observersStarted) {
             observersStarted=true
             scope.launch { runtime.state.map { it.profile?.name to it.preferences.enabled }.distinctUntilChanged().collect {
@@ -195,6 +236,7 @@ class MediaProbe(private val context: Context,private val runtime: PulseRuntime)
             } }
             scope.launch { runtime.state.filter { it.configurationReady }.map { it.routing }.distinctUntilChanged().collect { routing ->
                 keepMediaProbeAvailable(routing)
+                updateRoutingWakeLock(routing)
                 if(!monitorMode && !routing) { stopSelf(); return@collect }
                 runCatching { updateForegroundType(routing) }.onFailure {
                     runtime.report("Background gesture routing stopped.")
@@ -221,6 +263,7 @@ class MediaProbe(private val context: Context,private val runtime: PulseRuntime)
             while(isActive) {
                 try {
                     runtime.mediaProbe.startPersistent()
+                    runtime.refreshMediaButtonTargetIfNeeded()
                     return@launch
                 } catch (_: Exception) {
                     // Accessibility key filtering can still route gestures while Android
@@ -242,7 +285,29 @@ class MediaProbe(private val context: Context,private val runtime: PulseRuntime)
         }
         startForeground(1,notification(),type)
     }
-    override fun onDestroy() { mediaProbeRetry?.cancel(); runtime.mediaProbe.stopPersistent(); scope.cancel(); super.onDestroy() }
+    private fun updateRoutingWakeLock(enabled: Boolean) {
+        if(enabled) {
+            try {
+                val lock=routingWakeLock ?: getSystemService(PowerManager::class.java)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"com.allen.pulse:gesture-routing")
+                    .apply { setReferenceCounted(false) }
+                if(!lock.isHeld) lock.acquire()
+                routingWakeLock=lock
+            } catch (_: RuntimeException) {
+                runtime.report("Could not keep the CPU awake for screen-off gesture routing.")
+            }
+        } else {
+            routingWakeLock?.let { lock -> if(lock.isHeld) lock.release() }
+            routingWakeLock=null
+        }
+    }
+    override fun onDestroy() {
+        mediaProbeRetry?.cancel()
+        runtime.mediaProbe.stopPersistent()
+        updateRoutingWakeLock(false)
+        scope.cancel()
+        super.onDestroy()
+    }
 }
 
 @AndroidEntryPoint class BootReceiver: BroadcastReceiver() {

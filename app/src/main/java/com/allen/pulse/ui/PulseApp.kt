@@ -200,6 +200,17 @@ import org.json.JSONObject
                         item { ToggleRow("Controller enabled",state.preferences.enabled) { vm.bool("enabled",it) } }
                         item { ToggleRow("Automatic profile switching",state.preferences.automatic) { vm.bool("automatic",it); vm.runtime.refreshDevices() } }
                         item { SettingRow("Background gesture routing","Keeps headset controls routed through Earbud Gestures",{ accessExplanation="background" }) }
+                        item { SettingRow("Battery & background settings","Allow background activity; enable Autostart on Xiaomi/Redmi",{
+                            val power=context.getSystemService(android.os.PowerManager::class.java)
+                            try {
+                                if(!power.isIgnoringBatteryOptimizations(context.packageName))
+                                    context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,Uri.parse("package:${context.packageName}")))
+                                else context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:${context.packageName}")))
+                            } catch(_: ActivityNotFoundException) {
+                                try { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:${context.packageName}"))) }
+                                catch(_: ActivityNotFoundException) { vm.runtime.report("App battery settings are unavailable on this device.") }
+                            }
+                        }) }
                         item { SettingRow("Stop background routing","Activity capture stays available",{ context.stopService(Intent(context,ControllerService::class.java)) }) }
                         item { ToggleRow("Restore monitor after reboot",state.preferences.reboot) { vm.bool("reboot",it) } }
                         item { HorizontalDivider(); Eyebrow("APPEARANCE & FEEDBACK") }
@@ -208,7 +219,9 @@ import org.json.JSONObject
                         item { ToggleRow("Haptic feedback",state.preferences.haptic) { vm.bool("haptic",it) } }
                         item { ToggleRow("Voice feedback",state.preferences.voice) { vm.bool("voice",it) } }
                         item { HorizontalDivider(); Eyebrow("ACCESS & DIAGNOSTICS") }
-                        item { SettingRow("Headset & device controls",if(state.accessConnected) "Accessibility connected" else "Optional accessibility access",{ accessExplanation="access" }) }
+                        item { SettingRow("Headset & device controls",state.accessibilityKeyFilterConflicts.takeIf { it.isNotEmpty() }
+                            ?.let { "Key filter conflict: ${it.joinToString()}" }
+                            ?: if(state.accessConnected) "Accessibility connected" else "Enable for reliable locked-screen key capture",{ accessExplanation="access" }) }
                         item { SettingRow("Media controls", "${state.mediaSessions.size} available media sessions",{ accessExplanation="media" }) }
                         item { SettingRow("Brightness access","Optional system settings access",{ accessExplanation="settings" }) }
                         item { SettingRow("Do Not Disturb access","Optional interruption control",{ accessExplanation="dnd" }) }
@@ -251,9 +264,11 @@ import org.json.JSONObject
         macroEditor?.let { m -> MacroEditor(m,vm,macros,{ macroEditor=null },{ vm.save(it); macroEditor=null },{ vm.delete(m); macroEditor=null }) }
         accessExplanation?.let { kind ->
             val text=when(kind) {
-                "access"->"Earbud Gestures uses accessibility to receive available headset keys and perform your assigned controls. Screen content is read only for scrolling and focused-element actions, never stored or shared. Some Bluetooth commands remain unavailable."
+                "access"->if(state.accessibilityKeyFilterConflicts.isNotEmpty())
+                    "Android grants headset-key filtering to only one accessibility service at a time. Another enabled service requests it: ${state.accessibilityKeyFilterConflicts.joinToString()}. Temporarily turn off that service in Android Accessibility settings, then keep Earbud Gestures enabled. Some Bluetooth commands remain unavailable."
+                else "Enable Earbud Gestures under Accessibility so it can filter available headset key events before other apps, including while the phone is locked. It also performs assigned controls. Screen content is read only for scrolling and focused-element actions, never stored or shared. Some Bluetooth commands remain unavailable."
                 "media"->"Android requires notification access to discover media sessions. Earbud Gestures uses it only for media controls and does not read or save notification contents."
-                "background"->"Earbud Gestures keeps a silent media session active while enabled gestures need background routing. Android may still prioritize another player's session on some devices."
+                "background"->"For screen-off routing, keep an active gesture mapping and Controller enabled, enable Headset & device controls under Accessibility, and allow Pulse to ignore battery optimization. This uses more battery while routing is active. On Xiaomi/Redmi, also set Battery to Unrestricted and turn on Autostart. Android may still prioritize another player's media session or reserve some headset commands."
                 "settings"->"Allow Earbud Gestures to change brightness only when you run an assigned brightness action."
                 else->"Allow Earbud Gestures to change Do Not Disturb when you run an assigned action."
             }

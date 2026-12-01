@@ -9,6 +9,8 @@ import android.media.session.PlaybackState
 import android.content.ComponentName
 import android.os.*
 import android.view.KeyEvent
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.view.accessibility.AccessibilityManager
 import com.allen.pulse.data.*
 import com.allen.pulse.engine.*
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -23,7 +25,8 @@ data class RuntimeState(val profile: Profile?=null,val preferences: Preferences=
     val devices: List<AudioDevice> = emptyList(),val recording: Boolean=false,val captured: Observation?=null,
     val live: String="Waiting for input",val logs: List<String> = emptyList(),val message: String="",
     val accessConnected: Boolean=false,val mediaProbe: Boolean=false,val duplicates: Int=0,
-    val mediaSessions: List<MediaSummary> = emptyList(),val routing: Boolean=false,val configurationReady: Boolean=false)
+    val mediaSessions: List<MediaSummary> = emptyList(),val routing: Boolean=false,val configurationReady: Boolean=false,
+    val accessibilityKeyFilterConflicts: List<String> = emptyList())
 data class MediaSummary(val packageName: String,val actions: Long,val playing: Boolean)
 
 @Singleton class PulseRuntime @Inject constructor(@param:ApplicationContext private val context: Context,
@@ -71,6 +74,7 @@ data class MediaSummary(val packageName: String,val actions: Long,val playing: B
         } }
         scope.launch { dao.macros().collect { macros=it } }
         refreshMediaSessions()
+        refreshAccessibilityKeyFilterConflicts()
         audio.registerAudioDeviceCallback(object: AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) { refreshDevices() }
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
@@ -99,6 +103,7 @@ data class MediaSummary(val packageName: String,val actions: Long,val playing: B
             mediaManager.addOnActiveSessionsChangedListener(mediaListener,ComponentName(context,PulseNotificationListener::class.java),Handler(Looper.getMainLooper()))
             sessionListenerRegistered=true
         } catch (_: SecurityException) { }
+        refreshMediaButtonTargetIfNeeded()
         scope.launch(Dispatchers.IO) {
             val sessions=actions.sessions()
             withContext(Dispatchers.Main.immediate) { cacheSessions(sessions) }
@@ -117,6 +122,7 @@ data class MediaSummary(val packageName: String,val actions: Long,val playing: B
                     override fun onPlaybackStateChanged(state: PlaybackState?) {
                         val preferred=controller.packageName.takeIf { state?.state==PlaybackState.STATE_PLAYING }
                         cacheSessions(actions.sessions(),preferred)
+                        if(state?.state==PlaybackState.STATE_PLAYING) refreshMediaButtonTargetIfNeeded()
                     }
                     override fun onSessionDestroyed() { refreshSessionSnapshot() }
                 }
@@ -139,6 +145,14 @@ data class MediaSummary(val packageName: String,val actions: Long,val playing: B
         mutable.update { it.copy(mediaSessions=external.map { c -> MediaSummary(c.packageName,c.playbackState?.actions?:0,c.playbackState?.state==android.media.session.PlaybackState.STATE_PLAYING) }) }
         updateBindings()
     }
+    fun refreshMediaButtonTargetIfNeeded() {
+        if(!mutable.value.routing) return
+        val target=if(Build.VERSION.SDK_INT>=33)
+            runCatching { mediaManager.mediaKeyEventSessionPackageName }.getOrNull()
+        else null
+        if(target==null || (target.isNotBlank() && target!=context.packageName))
+            mediaProbe.refreshMediaButtonPriority()
+    }
     private fun refreshSessionSnapshot() { cacheSessions(actions.sessions()) }
     fun refreshDevices() {
         val devices=audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).mapNotNull { d ->
@@ -159,6 +173,17 @@ data class MediaSummary(val packageName: String,val actions: Long,val playing: B
         }
     }
     fun accessConnected(value: Boolean) { mutable.update { it.copy(accessConnected=value) }; if(!value) { engine.cancel(); cancelHoldRepeat(); suppressedHoldPress=null } }
+    fun refreshAccessibilityKeyFilterConflicts() {
+        val conflicts=runCatching {
+            context.getSystemService(AccessibilityManager::class.java)
+                .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                .filter { it.resolveInfo.serviceInfo.packageName!=context.packageName &&
+                    (it.flags and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS)!=0 }
+                .map { it.resolveInfo.loadLabel(context.packageManager).toString() }
+                .distinct()
+        }.getOrDefault(emptyList())
+        mutable.update { if(it.accessibilityKeyFilterConflicts==conflicts) it else it.copy(accessibilityKeyFilterConflicts=conflicts) }
+    }
     fun probe(value: Boolean) { mutable.update { it.copy(mediaProbe=value) } }
     fun report(message: String) { mutable.update { it.copy(message=message) } }
     fun clearMessage() { report("") }
