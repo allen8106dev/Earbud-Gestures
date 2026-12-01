@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Earbud Gestures</string>
+    <string name="accessibility_description">Earbud Gestures receives supported headset key events and performs only the controls you assign. Screen content is accessed only for scrolling and focused-element actions, and is never stored or transmitted. Bluetooth media commands may be routed directly to another player.</string>
+    <string name="media_access_label">Earbud Gestures media controls</string>
+</resources>
